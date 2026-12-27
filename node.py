@@ -12,6 +12,7 @@ NODE_ID = os.environ["NODE_ID"]
 PEERS = [peer.strip() for peer in os.environ["PEERS"].split(",") if peer.strip()]
 
 lamport = 0
+vector_clock = {NODE_ID: 0}
 messages = []
 seen_ids = set()
 state_lock = threading.Lock()
@@ -64,14 +65,17 @@ class Handler(BaseHTTPRequestHandler):
             message_id = str(uuid.uuid4())
             with state_lock:
                 lamport += 1
+                vector_clock[NODE_ID] += 1
+                sent_vc = dict(vector_clock)
                 message = {
                     "id": message_id,
                     "text": data["text"],
                     "from": NODE_ID,
                     "lamport": lamport,
+                    "vc": sent_vc,
                 }
                 seen_ids.add(message_id)
-                messages.append({key: message[key] for key in ("text", "from", "lamport")})
+                messages.append({key: message[key] for key in ("text", "from", "lamport", "vc")})
 
             # Start one independent retry loop per peer; the client gets its reply now.
             for peer in PEERS:
@@ -80,22 +84,32 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/deliver":
             data = self.body()
-            required = ("id", "text", "from", "lamport")
+            required = ("id", "text", "from", "lamport", "vc")
             if any(key not in data for key in required):
                 return self.reply(400, {"error": "invalid message"})
             try:
                 received_time = int(data["lamport"])
             except (TypeError, ValueError):
                 return self.reply(400, {"error": "invalid lamport time"})
+            received_vc = data["vc"]
+            if not isinstance(received_vc, dict) or any(
+                not isinstance(node, str) or not isinstance(count, int) or isinstance(count, bool) or count < 0
+                for node, count in received_vc.items()
+            ):
+                return self.reply(400, {"error": "invalid vector clock"})
 
             with state_lock:
                 if data["id"] not in seen_ids:
                     seen_ids.add(data["id"])
                     lamport = max(lamport, received_time) + 1
+                    for node, count in received_vc.items():
+                        vector_clock[node] = max(vector_clock.get(node, 0), count)
+                    vector_clock[NODE_ID] += 1
                     messages.append({
                         "text": data["text"],
                         "from": data["from"],
                         "lamport": received_time,
+                        "vc": dict(received_vc),
                     })
             return self.reply(200, {"ok": True})
 
