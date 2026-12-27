@@ -15,7 +15,46 @@ lamport = 0
 vector_clock = {NODE_ID: 0}
 messages = []
 seen_ids = set()
+pending = []
+pending_ids = set()
 state_lock = threading.Lock()
+
+
+def log_counts():
+    counts = {}
+    for message in messages:
+        sender = message["from"]
+        counts[sender] = counts.get(sender, 0) + 1
+    return counts
+
+
+def dependencies_satisfied(required):
+    counts = log_counts()
+    return all(counts.get(node, 0) >= count for node, count in required.items())
+
+
+def show_message(message):
+    """Record one causally-ready message and advance clocks for its delivery."""
+    global lamport
+    lamport = max(lamport, message["lamport"]) + 1
+    for node, count in message["vc"].items():
+        vector_clock[node] = max(vector_clock.get(node, 0), count)
+    vector_clock[NODE_ID] += 1
+    messages.append({key: message[key] for key in ("text", "from", "lamport", "vc", "seen")})
+    seen_ids.add(message["id"])
+    pending_ids.discard(message["id"])
+
+
+def drain_pending():
+    """Show all buffered messages whose causal dependencies have arrived."""
+    while True:
+        for index, message in enumerate(pending):
+            if dependencies_satisfied(message["seen"]):
+                pending.pop(index)
+                show_message(message)
+                break
+        else:
+            return
 
 
 def deliver_until_accepted(peer, message):
@@ -67,15 +106,17 @@ class Handler(BaseHTTPRequestHandler):
                 lamport += 1
                 vector_clock[NODE_ID] += 1
                 sent_vc = dict(vector_clock)
+                seen = log_counts()
                 message = {
                     "id": message_id,
                     "text": data["text"],
                     "from": NODE_ID,
                     "lamport": lamport,
                     "vc": sent_vc,
+                    "seen": seen,
                 }
                 seen_ids.add(message_id)
-                messages.append({key: message[key] for key in ("text", "from", "lamport", "vc")})
+                messages.append({key: message[key] for key in ("text", "from", "lamport", "vc", "seen")})
 
             # Start one independent retry loop per peer; the client gets its reply now.
             for peer in PEERS:
@@ -84,7 +125,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/deliver":
             data = self.body()
-            required = ("id", "text", "from", "lamport", "vc")
+            required = ("id", "text", "from", "lamport", "vc", "seen")
             if any(key not in data for key in required):
                 return self.reply(400, {"error": "invalid message"})
             try:
@@ -92,25 +133,31 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 return self.reply(400, {"error": "invalid lamport time"})
             received_vc = data["vc"]
+            received_seen = data["seen"]
             if not isinstance(received_vc, dict) or any(
                 not isinstance(node, str) or not isinstance(count, int) or isinstance(count, bool) or count < 0
                 for node, count in received_vc.items()
             ):
                 return self.reply(400, {"error": "invalid vector clock"})
+            if not isinstance(received_seen, dict) or any(
+                not isinstance(node, str) or not isinstance(count, int) or isinstance(count, bool) or count < 0
+                for node, count in received_seen.items()
+            ):
+                return self.reply(400, {"error": "invalid seen counts"})
 
             with state_lock:
-                if data["id"] not in seen_ids:
-                    seen_ids.add(data["id"])
-                    lamport = max(lamport, received_time) + 1
-                    for node, count in received_vc.items():
-                        vector_clock[node] = max(vector_clock.get(node, 0), count)
-                    vector_clock[NODE_ID] += 1
-                    messages.append({
+                if data["id"] not in seen_ids and data["id"] not in pending_ids:
+                    message = {
+                        "id": data["id"],
                         "text": data["text"],
                         "from": data["from"],
                         "lamport": received_time,
                         "vc": dict(received_vc),
-                    })
+                        "seen": dict(received_seen),
+                    }
+                    pending.append(message)
+                    pending_ids.add(data["id"])
+                    drain_pending()
             return self.reply(200, {"ok": True})
 
         return self.reply(404, {"error": "not found"})
