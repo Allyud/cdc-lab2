@@ -17,6 +17,9 @@ messages = []
 seen_ids = set()
 pending = []
 pending_ids = set()
+store = {}
+store_counters = {}
+store_seen_ids = set()
 state_lock = threading.Lock()
 
 
@@ -57,6 +60,41 @@ def drain_pending():
             return
 
 
+def vc_before(left, right):
+    nodes = left.keys() | right.keys()
+    less_or_equal = all(left.get(node, 0) <= right.get(node, 0) for node in nodes)
+    return less_or_equal and any(left.get(node, 0) < right.get(node, 0) for node in nodes)
+
+
+def apply_version(key, version_id, value, vc):
+    """Merge a replicated version, retaining only maximal causal versions."""
+    store_counters[key] = max(store_counters.get(key, 0), vc.get(NODE_ID, 0))
+    if version_id in store_seen_ids:
+        return
+    store_seen_ids.add(version_id)
+    current = store.setdefault(key, [])
+    if any(existing["vc"] == vc for existing in current):
+        return
+    if any(vc_before(vc, existing["vc"]) for existing in current):
+        return
+    store[key] = [existing for existing in current if not vc_before(existing["vc"], vc)]
+    store[key].append({"value": value, "vc": dict(vc)})
+
+
+def replicate_version_until_accepted(peer, version):
+    url = f"http://{peer}/store-deliver"
+    payload = json.dumps(version).encode()
+    while True:
+        request = Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urlopen(request, timeout=1) as response:
+                if 200 <= response.status < 300:
+                    return
+        except (HTTPError, URLError, TimeoutError, OSError):
+            pass
+        time.sleep(0.5)
+
+
 def deliver_until_accepted(peer, message):
     """Retry delivery so messages sent during a partition arrive after healing."""
     url = f"http://{peer}/deliver"
@@ -92,6 +130,14 @@ class Handler(BaseHTTPRequestHandler):
             with state_lock:
                 snapshot = list(messages)
             return self.reply(200, {"messages": snapshot})
+        if self.path.startswith("/kv/"):
+            key = self.path[len("/kv/"):]
+            with state_lock:
+                versions = [
+                    {"value": version["value"], "vc": dict(version["vc"])}
+                    for version in store.get(key, [])
+                ]
+            return self.reply(200, {"versions": versions})
         return self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -160,10 +206,47 @@ class Handler(BaseHTTPRequestHandler):
                     drain_pending()
             return self.reply(200, {"ok": True})
 
+        if self.path == "/store-deliver":
+            data = self.body()
+            if any(field not in data for field in ("id", "key", "value", "vc")):
+                return self.reply(400, {"error": "invalid version"})
+            vc = data["vc"]
+            if not isinstance(vc, dict) or any(
+                not isinstance(node, str) or not isinstance(count, int) or isinstance(count, bool) or count < 0
+                for node, count in vc.items()
+            ):
+                return self.reply(400, {"error": "invalid version clock"})
+            with state_lock:
+                apply_version(data["key"], data["id"], data["value"], vc)
+            return self.reply(200, {"ok": True})
+
         return self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
-        return self.reply(404, {"error": "not implemented"})
+        if not self.path.startswith("/kv/") or self.path == "/kv/":
+            return self.reply(404, {"error": "not found"})
+        key = self.path[len("/kv/"):]
+        data = self.body()
+        if "value" not in data or not isinstance(data.get("context", {}), dict):
+            return self.reply(400, {"error": "invalid write"})
+        context = data.get("context", {})
+        if any(
+            not isinstance(node, str) or not isinstance(count, int) or isinstance(count, bool) or count < 0
+            for node, count in context.items()
+        ):
+            return self.reply(400, {"error": "invalid context"})
+        version_id = str(uuid.uuid4())
+        with state_lock:
+            counter = max(store_counters.get(key, 0), context.get(NODE_ID, 0)) + 1
+            vc = dict(context)
+            vc[NODE_ID] = counter
+            version = {"id": version_id, "key": key, "value": data["value"], "vc": vc}
+            apply_version(key, version_id, data["value"], vc)
+        for peer in PEERS:
+            threading.Thread(
+                target=replicate_version_until_accepted, args=(peer, version), daemon=True
+            ).start()
+        return self.reply(200, {"ok": True})
 
     def log_message(self, *args):
         pass
