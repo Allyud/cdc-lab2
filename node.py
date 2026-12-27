@@ -1,10 +1,35 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
+"""One node for the logical clocks lab."""
 import json
 import os
+import threading
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+NODE_ID = os.environ["NODE_ID"]
+PEERS = [peer.strip() for peer in os.environ["PEERS"].split(",") if peer.strip()]
+
+lamport = 0
+messages = []
+seen_ids = set()
+state_lock = threading.Lock()
+
+
+def deliver_until_accepted(peer, message):
+    """Retry delivery so messages sent during a partition arrive after healing."""
+    url = f"http://{peer}/deliver"
+    payload = json.dumps(message).encode()
+    while True:
+        request = Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urlopen(request, timeout=1) as response:
+                if 200 <= response.status < 300:
+                    return
+        except (HTTPError, URLError, TimeoutError, OSError):
+            pass
+        time.sleep(0.5)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -17,18 +42,67 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def body(self):
-        return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+        length = int(self.headers.get("Content-Length", 0))
+        return json.loads(self.rfile.read(length) or b"{}")
 
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+        if self.path == "/log":
+            with state_lock:
+                snapshot = list(messages)
+            return self.reply(200, {"messages": snapshot})
+        return self.reply(404, {"error": "not found"})
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
+        global lamport
+        if self.path == "/say":
+            data = self.body()
+            if "text" not in data:
+                return self.reply(400, {"error": "missing text"})
+
+            message_id = str(uuid.uuid4())
+            with state_lock:
+                lamport += 1
+                message = {
+                    "id": message_id,
+                    "text": data["text"],
+                    "from": NODE_ID,
+                    "lamport": lamport,
+                }
+                seen_ids.add(message_id)
+                messages.append({key: message[key] for key in ("text", "from", "lamport")})
+
+            # Start one independent retry loop per peer; the client gets its reply now.
+            for peer in PEERS:
+                threading.Thread(target=deliver_until_accepted, args=(peer, message), daemon=True).start()
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/deliver":
+            data = self.body()
+            required = ("id", "text", "from", "lamport")
+            if any(key not in data for key in required):
+                return self.reply(400, {"error": "invalid message"})
+            try:
+                received_time = int(data["lamport"])
+            except (TypeError, ValueError):
+                return self.reply(400, {"error": "invalid lamport time"})
+
+            with state_lock:
+                if data["id"] not in seen_ids:
+                    seen_ids.add(data["id"])
+                    lamport = max(lamport, received_time) + 1
+                    messages.append({
+                        "text": data["text"],
+                        "from": data["from"],
+                        "lamport": received_time,
+                    })
+            return self.reply(200, {"ok": True})
+
+        return self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        return self.reply(404, {"error": "not implemented"})
 
     def log_message(self, *args):
         pass
