@@ -1,6 +1,7 @@
 """One node for the logical clocks lab."""
 import json
 import os
+import queue
 import threading
 import time
 import uuid
@@ -10,6 +11,7 @@ from urllib.request import Request, urlopen
 
 NODE_ID = os.environ["NODE_ID"]
 PEERS = [peer.strip() for peer in os.environ["PEERS"].split(",") if peer.strip()]
+PEER_NAMES = {peer.split(":", 1)[0]: peer for peer in PEERS}
 
 lamport = 0
 vector_clock = {NODE_ID: 0}
@@ -20,6 +22,10 @@ pending_ids = set()
 store = {}
 store_counters = {}
 store_seen_ids = set()
+balance = 1000
+transfer_seen_ids = set()
+snapshots = {}
+channel_queues = {peer: queue.Queue() for peer in PEERS}
 state_lock = threading.Lock()
 
 
@@ -95,6 +101,50 @@ def replicate_version_until_accepted(peer, version):
         time.sleep(0.5)
 
 
+def enqueue_channel(peer, path, payload):
+    """Queue transfers and markers together to preserve per-channel FIFO order."""
+    channel_queues[peer].put((path, payload))
+
+
+def channel_worker(peer):
+    while True:
+        path, payload = channel_queues[peer].get()
+        encoded = json.dumps(payload).encode()
+        while True:
+            request = Request(
+                f"http://{peer}{path}", encoded,
+                {"Content-Type": "application/json"}, method="POST"
+            )
+            try:
+                with urlopen(request, timeout=1) as response:
+                    if 200 <= response.status < 300:
+                        break
+            except (HTTPError, URLError, TimeoutError, OSError):
+                pass
+            time.sleep(0.5)
+        channel_queues[peer].task_done()
+
+
+def begin_snapshot(snapshot_id):
+    snapshots[snapshot_id] = {
+        "done": False,
+        "balance": balance,
+        "in_flight": {name: [] for name in PEER_NAMES},
+        "recording": set(PEER_NAMES),
+    }
+    marker = {"id": snapshot_id, "from": NODE_ID}
+    for peer in PEERS:
+        enqueue_channel(peer, "/marker", marker)
+
+
+def record_marker(snapshot_id, source):
+    if snapshot_id not in snapshots:
+        begin_snapshot(snapshot_id)
+    snapshot = snapshots[snapshot_id]
+    snapshot["recording"].discard(source)
+    snapshot["done"] = not snapshot["recording"]
+
+
 def deliver_until_accepted(peer, message):
     """Retry delivery so messages sent during a partition arrive after healing."""
     url = f"http://{peer}/deliver"
@@ -126,6 +176,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
+        if self.path == "/balance":
+            with state_lock:
+                current_balance = balance
+            return self.reply(200, {"balance": current_balance})
         if self.path == "/log":
             with state_lock:
                 snapshot = list(messages)
@@ -138,10 +192,22 @@ class Handler(BaseHTTPRequestHandler):
                     for version in store.get(key, [])
                 ]
             return self.reply(200, {"versions": versions})
+        if self.path.startswith("/snapshot/"):
+            snapshot_id = self.path[len("/snapshot/"):]
+            with state_lock:
+                snapshot = snapshots.get(snapshot_id)
+                if snapshot is None:
+                    return self.reply(404, {"error": "unknown snapshot"})
+                result = {
+                    "done": snapshot["done"],
+                    "balance": snapshot["balance"],
+                    "in_flight": {peer: list(amounts) for peer, amounts in snapshot["in_flight"].items()},
+                }
+            return self.reply(200, result)
         return self.reply(404, {"error": "not found"})
 
     def do_POST(self):
-        global lamport
+        global lamport, balance
         if self.path == "/say":
             data = self.body()
             if "text" not in data:
@@ -220,6 +286,53 @@ class Handler(BaseHTTPRequestHandler):
                 apply_version(data["key"], data["id"], data["value"], vc)
             return self.reply(200, {"ok": True})
 
+        if self.path == "/transfer":
+            data = self.body()
+            target = data.get("to")
+            amount = data.get("amount")
+            if target not in PEER_NAMES or not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
+                return self.reply(400, {"error": "invalid transfer"})
+            transfer = {"id": str(uuid.uuid4()), "from": NODE_ID, "amount": amount}
+            with state_lock:
+                balance -= amount
+                enqueue_channel(PEER_NAMES[target], "/transfer-deliver", transfer)
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/transfer-deliver":
+            data = self.body()
+            if any(field not in data for field in ("id", "from", "amount")):
+                return self.reply(400, {"error": "invalid transfer"})
+            amount = data["amount"]
+            if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
+                return self.reply(400, {"error": "invalid transfer amount"})
+            source = data["from"]
+            if source not in PEER_NAMES:
+                return self.reply(400, {"error": "invalid transfer source"})
+            with state_lock:
+                if data["id"] not in transfer_seen_ids:
+                    transfer_seen_ids.add(data["id"])
+                    for snapshot in snapshots.values():
+                        if source in snapshot["recording"]:
+                            snapshot["in_flight"][source].append(amount)
+                    balance += amount
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/marker":
+            data = self.body()
+            if any(field not in data for field in ("id", "from")):
+                return self.reply(400, {"error": "invalid marker"})
+            if data["from"] not in PEER_NAMES:
+                return self.reply(400, {"error": "invalid marker source"})
+            with state_lock:
+                record_marker(data["id"], data["from"])
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/snapshot":
+            snapshot_id = str(uuid.uuid4())
+            with state_lock:
+                begin_snapshot(snapshot_id)
+            return self.reply(200, {"id": snapshot_id})
+
         return self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
@@ -251,5 +364,8 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+
+for channel_peer in PEERS:
+    threading.Thread(target=channel_worker, args=(channel_peer,), daemon=True).start()
 
 ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
